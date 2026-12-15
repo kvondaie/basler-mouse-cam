@@ -40,12 +40,19 @@ small brain and camera motion.
 - **Choose video(s)…** picks one or more saved videos. They run one after another in the
   background, so you can keep using the camera.
 - **Run after each recording** does it automatically whenever a recording stops.
+- **Frames** picks which frames go into the average (0-based, both ends included):
+  `0-199, 250-` means frames 0–199 and 250 to the end. Leave it blank to use all frames.
 - Each result opens in its own window. **Raw (not registered)** shows the plain average for comparison.
+  A plot under the image shows how far each frame was shifted, so you can spot when the mouse moved.
+  Type a new selection under it and click **Re-average these frames** to leave those stretches out.
+- Averages of a subset get the selection in their file names (e.g. `_registered_avg_f0-80+330-404.tif`),
+  so they never overwrite the all-frames average.
 
 It takes about 15 s for a 400-frame 1920×1200 video. From the command line, for videos you already have:
 
 ```bash
 uv run register_average.py path/to/A4434_20261215_113954.mp4 more/videos/*.mp4
+uv run register_average.py path/to/video.mp4 --frames "0-80, 330-"
 ```
 
 ## Output
