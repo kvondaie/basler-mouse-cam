@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.pyc
+*.log
+.DS_Store
+uv.lock
+
+# recordings never go in the repo
+*.png
+*.mp4
+*.mkv
+*.avi
+*_frames.csv
+sessions.csv

@@ -1,0 +1,11 @@
+[project]
+name = "basler-mouse-cam"
+version = "0.1.0"
+description = "Live view, snapshots, video recording and per-mouse session logging for Basler cameras"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pypylon>=4",
+    "numpy",
+    "opencv-python",
+]
