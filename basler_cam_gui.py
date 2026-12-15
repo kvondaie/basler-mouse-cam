@@ -24,6 +24,8 @@ import cv2
 import numpy as np
 from pypylon import genicam, pylon
 
+import register_average as ra
+
 APP_NAME = "Basler Mouse Cam"
 CONFIG_PATH = Path.home() / ".basler_mouse_cam.json"
 DEFAULT_OUT = Path.home() / "Documents" / "basler-recordings"
@@ -267,6 +269,9 @@ class App:
             "AutoExposureTimeUpperLimit": 30_000.0, "AutoTargetBrightness": 0.5}))
         self.recorder = None
         self.rec_info = None
+        self.last_video = None
+        self.analysis = None        # {"thread", "path", "progress", "result" / "error"} while one runs
+        self.analysis_queue = []    # videos waiting to be registered
         self.last_seq = -1
         self.photo = None
         self._syncing = False
@@ -292,6 +297,8 @@ class App:
         self.cfg["out_dir"] = str(self.out_dir)
         self.cfg["camera"] = self.cam.desired
         self.cfg["format"] = self.fmt_var.get()
+        if hasattr(self, "avg_after_var"):
+            self.cfg["avg_after_recording"] = self.avg_after_var.get()
         try:
             CONFIG_PATH.write_text(json.dumps(self.cfg, indent=2))
         except Exception as e:
@@ -374,6 +381,18 @@ class App:
         ttk.Checkbutton(v, text="Contrast stretch", variable=self.stretch_var).pack(anchor="w")
         self.sat_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(v, text="Show saturated pixels in red", variable=self.sat_var).pack(anchor="w")
+
+        # Analysis
+        a = ttk.LabelFrame(side, text="Register & average", padding=8)
+        a.pack(fill="x", pady=(0, 8))
+        ttk.Button(a, text="Choose video(s)…", command=self.choose_analysis).pack(fill="x", pady=2)
+        self.avg_after_var = tk.BooleanVar(value=self.cfg.get("avg_after_recording", False))
+        ttk.Checkbutton(a, text="Run after each recording", variable=self.avg_after_var,
+                        command=self._save_cfg).pack(anchor="w")
+        self.ana_label = ttk.Label(a, text="Aligns frames, then averages them.", foreground="#555",
+                                   wraplength=270)
+        self.ana_label.pack(anchor="w", pady=(4, 0))
+        self.ana_bar = ttk.Progressbar(a, maximum=1.0, length=260)
 
         # Log
         g = ttk.LabelFrame(side, text="Saved this session", padding=8)
@@ -565,9 +584,99 @@ class App:
                             activebackground=self.root.cget("bg"))
         self.rec_label.config(text=f"Saved {summary['frames']} frames, {summary['duration_s']:.1f} s"
                                    f" ({summary['mean_fps']:.1f} fps){drop}" + (f". {note}" if note else ""))
+        self.last_video = info["path"]
+        if self.avg_after_var.get() and summary["frames"] > 1 and note != "Stopped: app closed":
+            self.queue_analysis([info["path"]])
+
+    # ---------- register & average
+    def choose_analysis(self):
+        start = self.last_video.parent if self.last_video else self.out_dir
+        files = filedialog.askopenfilenames(
+            initialdir=str(start if start.exists() else Path.home()), title="Choose video(s) to register & average",
+            filetypes=[("Videos", "*.mp4 *.mkv *.avi"), ("All files", "*")])
+        if files:
+            self.queue_analysis([Path(f) for f in files])
+
+    def queue_analysis(self, paths):
+        self.analysis_queue.extend(paths)
+        self._next_analysis()
+
+    def _next_analysis(self):
+        if self.analysis or not self.analysis_queue:
+            return
+        path = self.analysis_queue.pop(0)
+        job = {"path": path, "progress": (0.0, "Starting…")}
+
+        def work():
+            try:
+                raw, avg, shifts = ra.register_average(
+                    path, lambda frac, text: job.__setitem__("progress", (frac, text)))
+                ra.save_outputs(path, avg, shifts)
+                job["result"] = (raw, avg, shifts)
+            except Exception as e:
+                job["error"] = str(e)
+
+        job["thread"] = threading.Thread(target=work, daemon=True)
+        self.analysis = job
+        self.ana_bar.pack(fill="x", pady=(4, 0))
+        job["thread"].start()
+
+    def _poll_analysis(self):
+        job = self.analysis
+        if not job:
+            return
+        frac, text = job["progress"]
+        waiting = f"  (+{len(self.analysis_queue)} queued)" if self.analysis_queue else ""
+        self.ana_bar["value"] = frac
+        self.ana_label.config(text=f"{job['path'].name}: {text}{waiting}")
+        if job["thread"].is_alive():
+            return
+        self.analysis = None
+        if "error" in job:
+            self.ana_label.config(text=f"{job['path'].name}: failed: {job['error']}")
+            self.log.insert(0, f"⚠️ average failed: {job['path'].name}")
+        else:
+            self.ana_label.config(text=f"{job['path'].name}: saved average next to the video.")
+            self.log.insert(0, f"🧮 {job['path'].stem}_registered_avg")
+            self.show_average(job["path"], *job["result"])
+        if not self.analysis_queue:
+            self.ana_bar.pack_forget()
+        self._next_analysis()
+
+    def show_average(self, path, raw, avg, shifts):
+        """Open a window with the registered average; a toggle shows the unregistered one."""
+        win = tk.Toplevel(self.root)
+        win.title(f"Registered average: {path.name}")
+        images = {"Registered": ra.stretch8(avg), "Raw (not registered)": ra.stretch8(raw)}
+        mode = tk.StringVar(value="Registered")
+        bar = ttk.Frame(win, padding=(8, 6))
+        bar.pack(fill="x")
+        for m in images:
+            ttk.Radiobutton(bar, text=m, value=m, variable=mode, command=lambda: draw()).pack(side="left")
+        ttk.Button(bar, text="Open folder",
+                   command=lambda: __import__("subprocess").run(["open", str(path.parent)])).pack(side="right")
+        ttk.Label(win, text=ra.shift_summary(shifts), padding=(8, 0)).pack(anchor="w")
+        ttk.Label(win, text=f"Saved: {path.stem}_registered_avg.tif / .png, {path.stem}_shifts.csv",
+                  foreground="#555", padding=(8, 0)).pack(anchor="w")
+        canvas = tk.Label(win, bg="black")
+        canvas.pack(fill="both", expand=True, padx=8, pady=8)
+        h, w = avg.shape
+        win.geometry(f"{min(w, 1100) + 16}x{int(min(w, 1100) * h / w) + 110}")
+
+        def draw(_e=None):
+            img = images[mode.get()]
+            cw, ch = max(canvas.winfo_width(), 100), max(canvas.winfo_height(), 100)
+            s = min(cw / w, ch / h)
+            disp = cv2.resize(img, (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_AREA)
+            dh, dw = disp.shape
+            canvas.photo = tk.PhotoImage(data=f"P5 {dw} {dh} 255\n".encode() + disp.tobytes(), format="PPM")
+            canvas.config(image=canvas.photo)
+
+        canvas.bind("<Configure>", draw)
 
     # ---------- main loop
     def tick(self):
+        self._poll_analysis()
         st = self.cam.state
         info = self.rec_info if self.recorder else None
         if info:
