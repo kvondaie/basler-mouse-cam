@@ -24,6 +24,8 @@ import cv2
 import numpy as np
 from pypylon import genicam, pylon
 
+import register_average as ra
+
 APP_NAME = "Basler Mouse Cam"
 CONFIG_PATH = Path.home() / ".basler_mouse_cam.json"
 DEFAULT_OUT = Path.home() / "Documents" / "basler-recordings"
@@ -267,6 +269,9 @@ class App:
             "AutoExposureTimeUpperLimit": 30_000.0, "AutoTargetBrightness": 0.5}))
         self.recorder = None
         self.rec_info = None
+        self.last_video = None
+        self.analysis = None        # {"thread", "path", "progress", "result" / "error"} while one runs
+        self.analysis_queue = []    # videos waiting to be registered
         self.last_seq = -1
         self.photo = None
         self._syncing = False
@@ -292,6 +297,8 @@ class App:
         self.cfg["out_dir"] = str(self.out_dir)
         self.cfg["camera"] = self.cam.desired
         self.cfg["format"] = self.fmt_var.get()
+        if hasattr(self, "avg_after_var"):
+            self.cfg["avg_after_recording"] = self.avg_after_var.get()
         try:
             CONFIG_PATH.write_text(json.dumps(self.cfg, indent=2))
         except Exception as e:
@@ -374,6 +381,24 @@ class App:
         ttk.Checkbutton(v, text="Contrast stretch", variable=self.stretch_var).pack(anchor="w")
         self.sat_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(v, text="Show saturated pixels in red", variable=self.sat_var).pack(anchor="w")
+
+        # Analysis
+        a = ttk.LabelFrame(side, text="Register & average", padding=8)
+        a.pack(fill="x", pady=(0, 8))
+        fr = ttk.Frame(a)
+        fr.pack(fill="x", pady=(0, 2))
+        ttk.Label(fr, text="Frames").pack(side="left")
+        self.frames_var = tk.StringVar()
+        ttk.Entry(fr, textvariable=self.frames_var, width=18).pack(side="left", padx=(6, 0), fill="x", expand=True)
+        ttk.Label(a, text="blank = all;  e.g. 0-199, 250-   (0-based)", foreground="#777").pack(anchor="w")
+        ttk.Button(a, text="Choose video(s)…", command=self.choose_analysis).pack(fill="x", pady=2)
+        self.avg_after_var = tk.BooleanVar(value=self.cfg.get("avg_after_recording", False))
+        ttk.Checkbutton(a, text="Run after each recording", variable=self.avg_after_var,
+                        command=self._save_cfg).pack(anchor="w")
+        self.ana_label = ttk.Label(a, text="Aligns frames, then averages them.", foreground="#555",
+                                   wraplength=270)
+        self.ana_label.pack(anchor="w", pady=(4, 0))
+        self.ana_bar = ttk.Progressbar(a, maximum=1.0, length=260)
 
         # Log
         g = ttk.LabelFrame(side, text="Saved this session", padding=8)
@@ -565,9 +590,174 @@ class App:
                             activebackground=self.root.cget("bg"))
         self.rec_label.config(text=f"Saved {summary['frames']} frames, {summary['duration_s']:.1f} s"
                                    f" ({summary['mean_fps']:.1f} fps){drop}" + (f". {note}" if note else ""))
+        self.last_video = info["path"]
+        if self.avg_after_var.get() and summary["frames"] > 1 and note != "Stopped: app closed":
+            self.queue_analysis([(info["path"], self.frames_var.get().strip())])
+
+    # ---------- register & average
+    def choose_analysis(self):
+        spec = self.frames_var.get().strip()
+        try:
+            ra.parse_frames(spec, 10**9)          # check the syntax before picking files
+        except ValueError as e:
+            messagebox.showwarning(APP_NAME, str(e))
+            return
+        start = self.last_video.parent if self.last_video else self.out_dir
+        files = filedialog.askopenfilenames(
+            initialdir=str(start if start.exists() else Path.home()), title="Choose video(s) to register & average",
+            filetypes=[("Videos", "*.mp4 *.mkv *.avi"), ("All files", "*")])
+        if files:
+            self.queue_analysis([(Path(f), spec) for f in files])
+
+    def queue_analysis(self, jobs):
+        """jobs: list of (video path, frame selection string)."""
+        self.analysis_queue.extend(jobs)
+        self._next_analysis()
+
+    def _next_analysis(self):
+        if self.analysis or not self.analysis_queue:
+            return
+        path, spec = self.analysis_queue.pop(0)
+        job = {"path": path, "spec": spec, "progress": (0.0, "Starting…")}
+
+        def work():
+            try:
+                result = ra.register_average(path, spec,
+                                             lambda frac, text: job.__setitem__("progress", (frac, text)))
+                ra.save_outputs(path, result)
+                job["result"] = result
+            except Exception as e:
+                job["error"] = str(e)
+
+        job["thread"] = threading.Thread(target=work, daemon=True)
+        self.analysis = job
+        self.ana_bar.pack(fill="x", pady=(4, 0))
+        job["thread"].start()
+
+    def _poll_analysis(self):
+        job = self.analysis
+        if not job:
+            return
+        frac, text = job["progress"]
+        waiting = f"  (+{len(self.analysis_queue)} queued)" if self.analysis_queue else ""
+        self.ana_bar["value"] = frac
+        self.ana_label.config(text=f"{job['path'].name}: {text}{waiting}")
+        if job["thread"].is_alive():
+            return
+        self.analysis = None
+        if "error" in job:
+            self.ana_label.config(text=f"{job['path'].name}: failed: {job['error']}")
+            self.log.insert(0, f"⚠️ average failed: {job['path'].name}")
+        else:
+            name = ra.output_stem(job["path"], job["result"]).name
+            self.ana_label.config(text=f"{job['path'].name}: saved {name}")
+            self.log.insert(0, f"🧮 {name}")
+            self.show_average(job["path"], job["result"])
+        if not self.analysis_queue:
+            self.ana_bar.pack_forget()
+        self._next_analysis()
+
+    @staticmethod
+    def _shift_plot(result, width=1000, height=150):
+        """Shift of each frame used (x orange, y blue) against frame number, as a grayscale-safe RGB image."""
+        img = np.full((height, width, 3), 255, np.uint8)
+        n_total, frames, sh = result["n_total"], result["frames"], result["shifts"]
+        pad_l, pad_r, pad_t, pad_b = 46, 10, 8, 22
+        pw, ph = width - pad_l - pad_r, height - pad_t - pad_b
+        lim = max(1.0, float(np.abs(sh).max()) * 1.1)
+        X = lambda i: int(pad_l + pw * i / max(n_total - 1, 1))
+        Y = lambda v: int(pad_t + ph * (0.5 - v / (2 * lim)))
+        sel = np.zeros(n_total, bool)
+        sel[frames] = True
+        for i in range(n_total):                    # shade frames that were used
+            if sel[i]:
+                cv2.line(img, (X(i), pad_t), (X(i), pad_t + ph), (232, 240, 250), max(1, pw // n_total + 1))
+        cv2.rectangle(img, (pad_l, pad_t), (pad_l + pw, pad_t + ph), (150, 150, 150), 1)
+        cv2.line(img, (pad_l, Y(0)), (pad_l + pw, Y(0)), (200, 200, 200), 1)
+        for col, color in ((0, (230, 120, 0)), (1, (30, 100, 200))):
+            pts = np.array([[X(i), Y(v)] for i, v in zip(frames, sh[:, col])], np.int32)
+            # break the line where the selection skips frames
+            breaks = np.where(np.diff(frames) > 1)[0] + 1
+            for seg in np.split(pts, breaks):
+                cv2.polylines(img, [seg], False, color, 1, cv2.LINE_AA)
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        for v in (lim, 0, -lim):
+            cv2.putText(img, f"{v:+.1f}", (2, Y(v) + 4), font, 0.38, (80, 80, 80), 1, cv2.LINE_AA)
+        for i in np.linspace(0, n_total - 1, 6).astype(int):
+            cv2.putText(img, str(i), (X(i) - 8, height - 6), font, 0.38, (80, 80, 80), 1, cv2.LINE_AA)
+        cv2.putText(img, "shift px:  x", (pad_l + 6, pad_t + 14), font, 0.4, (230, 120, 0), 1, cv2.LINE_AA)
+        cv2.putText(img, "y", (pad_l + 102, pad_t + 14), font, 0.4, (30, 100, 200), 1, cv2.LINE_AA)
+        cv2.putText(img, "frame number", (pad_l + pw - 96, pad_t + 14), font, 0.38, (80, 80, 80), 1, cv2.LINE_AA)
+        return img
+
+    def show_average(self, path, result):
+        """Window with the registered average, a raw/registered toggle, the shift trace,
+        and a box to re-average a different set of frames."""
+        avg, raw = result["avg"], result["raw"]
+        win = tk.Toplevel(self.root)
+        win.title(f"Registered average: {path.name}")
+        images = {"Registered": ra.stretch8(avg), "Raw (not registered)": ra.stretch8(raw)}
+        mode = tk.StringVar(value="Registered")
+        bar = ttk.Frame(win, padding=(8, 6))
+        bar.pack(fill="x")
+        for m in images:
+            ttk.Radiobutton(bar, text=m, value=m, variable=mode, command=lambda: draw()).pack(side="left")
+        ttk.Button(bar, text="Open folder",
+                   command=lambda: __import__("subprocess").run(["open", str(path.parent)])).pack(side="right")
+        ttk.Label(win, text=ra.shift_summary(result), padding=(8, 0)).pack(anchor="w")
+        ttk.Label(win, text=f"Saved: {ra.output_stem(path, result).name}.tif / .png", foreground="#555",
+                  padding=(8, 0)).pack(anchor="w")
+
+        # re-average a different selection of frames
+        sel_bar = ttk.Frame(win, padding=(8, 4))
+        sel_bar.pack(fill="x", side="bottom")
+        ttk.Label(sel_bar, text=f"Frames (0-{result['n_total'] - 1}):").pack(side="left")
+        spec_var = tk.StringVar(value=ra.format_frames(result["frames"]))
+        ttk.Entry(sel_bar, textvariable=spec_var, width=36).pack(side="left", padx=6)
+
+        def reaverage():
+            try:
+                ra.parse_frames(spec_var.get(), result["n_total"])
+            except ValueError as e:
+                messagebox.showwarning(APP_NAME, str(e), parent=win)
+                return
+            self.queue_analysis([(path, spec_var.get().strip())])
+
+        ttk.Button(sel_bar, text="Re-average these frames", command=reaverage).pack(side="left")
+        ttk.Label(sel_bar, text="  e.g. 0-199, 250-", foreground="#777").pack(side="left")
+
+        plot = tk.Label(win, bg="white")
+        plot.pack(fill="x", side="bottom", padx=8)
+        canvas = tk.Label(win, bg="black")
+        canvas.pack(fill="both", expand=True, padx=8, pady=8)
+        h, w = avg.shape
+        win_w = min(w, 1100)
+        win.geometry(f"{win_w + 16}x{int(win_w * h / w) + 300}")
+
+        def draw(_e=None):
+            img = images[mode.get()]
+            cw, ch = max(canvas.winfo_width(), 100), max(canvas.winfo_height(), 100)
+            s = min(cw / w, ch / h)
+            disp = cv2.resize(img, (max(1, int(w * s)), max(1, int(h * s))), interpolation=cv2.INTER_AREA)
+            dh, dw = disp.shape
+            canvas.photo = tk.PhotoImage(data=f"P5 {dw} {dh} 255\n".encode() + disp.tobytes(), format="PPM")
+            canvas.config(image=canvas.photo)
+
+        def draw_plot(_e=None):
+            pw = max(plot.winfo_width(), 300)
+            if getattr(plot, "drawn_w", None) == pw:
+                return
+            rgb = self._shift_plot(result, pw, 150)
+            plot.photo = tk.PhotoImage(data=f"P6 {pw} 150 255\n".encode() + rgb.tobytes(), format="PPM")
+            plot.config(image=plot.photo)
+            plot.drawn_w = pw
+
+        canvas.bind("<Configure>", draw)
+        plot.bind("<Configure>", draw_plot)
 
     # ---------- main loop
     def tick(self):
+        self._poll_analysis()
         st = self.cam.state
         info = self.rec_info if self.recorder else None
         if info:

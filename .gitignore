@@ -12,3 +12,5 @@ uv.lock
 *.avi
 *_frames.csv
 sessions.csv
+*.tif
+*_shifts.csv
